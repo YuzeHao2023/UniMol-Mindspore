@@ -18,19 +18,21 @@ def init_bert_params(module):
     
     def normal_(data):
         # MindSpore中无in-place操作，替换torch.normal_为标准正态分布初始化
-        normal_data = ops.normal(data.shape, mean=0.0, std=0.02, dtype=data.dtype)
-        data.assign_value(normal_data.astype(data.dtype))
+        from mindspore.common.initializer import initializer, Normal
+        normal_data = initializer(Normal(sigma=0.02), data.shape, data.dtype)
+        data.assign_value(normal_data)
     
     if isinstance(module, nn.Dense):
         normal_(module.weight)
         if module.bias is not None:
-            module.bias.assign_value(ops.zeros_like(module.bias))  # 替换zero_为assign zeros
+            module.bias.assign_value(ops.zeros(module.bias.shape, dtype=module.bias.dtype))  # 替换zero_为assign zeros
     if isinstance(module, nn.Embedding):
-        normal_(module.weight)
-        if module.padding_idx is not None:
+        normal_(module.embedding_table)  # MindSpore Embedding使用embedding_table
+        if hasattr(module, 'padding_idx') and module.padding_idx is not None:
             # 对padding_idx位置的权重置零
-            padding_weight = ops.zeros_like(module.weight.data[module.padding_idx])
-            module.weight.data[module.padding_idx] = padding_weight
+            weight_data = module.embedding_table.asnumpy()
+            weight_data[module.padding_idx, :] = 0.0
+            module.embedding_table.set_data(ms.Tensor(weight_data, dtype=module.embedding_table.dtype))
 
 
 def relative_position_bucket(relative_position, num_buckets=32, max_distance=128):

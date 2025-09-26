@@ -1,6 +1,7 @@
 """isort:skip_file"""
 
-from .layer_norm import LayerNorm
+# from .layer_norm import LayerNorm  # 使用标准MindSpore LayerNorm
+from mindspore.nn import LayerNorm
 from .rms_norm import RMSNorm
 from .softmax_dropout import softmax_dropout
 from .multihead_attention import SelfMultiheadAttention, CrossMultiheadAttention

@@ -8,11 +8,13 @@ import logging
 import mindspore as ms
 import mindspore.mint.nn as nn  # 优先使用 mint.nn
 import mindspore.mint.nn.functional as F
+import mindspore.mint as mint  # 添加mint API
+from mindspore.nn import CellDict
 from unicore import utils
 from unicore.models import BaseUnicoreModel, register_model, register_model_architecture
 from unicore.modules import LayerNorm, init_bert_params
 import unimol
-# from unimol.models.transformer_encoder_with_pair import TransformerEncoderWithPair
+from unimol.models.transformer_encoder_with_pair import TransformerEncoderWithPair
 from typing import Dict, Any, List
 import numpy as np
 
@@ -145,27 +147,25 @@ class UniMolModel(BaseUnicoreModel):
         else:
             print(f"✅ padding_idx 有效：{self.padding_idx}（字典长度={dict_len}）")
 
-        # 2. 创建 nn.Embedding（仅按位置传参，依赖全局Ascend配置）
-        self.embed_tokens = nn.Embedding(
+        # 2. 创建 nn.Embedding（使用标准MindSpore Embedding）
+        from mindspore.nn import Embedding
+        self.embed_tokens = Embedding(
             dict_len,  # 词汇表大小
             args.encoder_embed_dim  # 嵌入维度
         )
         assert self.embed_tokens.padding_idx is None, f"Embedding padding_idx异常：{self.embed_tokens.padding_idx}"
         print(f"✅ Embedding 创建成功（size={dict_len}, dim={args.encoder_embed_dim}）")
 
-        # 3. 手动置零 padding 行权重（用index_fill简化，无设备操作）
-        weight = self.embed_tokens.weight.data
-        # 创建全1掩码 + 置零padding行
-        mask = ms.ops.ones_like(weight, dtype=ms.float32)
-        padding_idx_tensor = ms.Tensor([self.padding_idx], dtype=ms.int32)
-        mask = ms.ops.index_fill(mask, 0, padding_idx_tensor, 0.0)  # 按行填充0
-        # 更新权重
-        new_weight = weight * mask
-        self.embed_tokens.weight.set_data(new_weight)
+        # 3. 手动置零 padding 行权重（简化处理，直接设置padding行为0）
+        weight = self.embed_tokens.embedding_table
+        # 直接将padding_idx行设置为0
+        weight_data = weight.asnumpy()
+        weight_data[self.padding_idx, :] = 0.0
+        self.embed_tokens.embedding_table.set_data(ms.Tensor(weight_data, dtype=weight.dtype))
         print(f"✅ padding 权重置零完成（padding_idx={self.padding_idx}）")
 
         # 4. 初始化核心模块（保留原逻辑，无设备操作）
-        self._num_updates = None
+        # _num_updates已在父类中初始化为Parameter，这里不需要重新定义
         # Transformer编码器
         self.encoder = TransformerEncoderWithPair(
             encoder_layers=args.encoder_layers,
@@ -204,8 +204,8 @@ class UniMolModel(BaseUnicoreModel):
         if args.masked_dist_loss > 0:
             self.dist_head = DistanceHead(args.encoder_attention_heads, args.activation_fn)
 
-        # 分类头（mint.nn.CellDict）
-        self.classification_heads = nn.CellDict()
+        # 分类头（使用mindspore.nn.CellDict）
+        self.classification_heads = CellDict()
         # 参数初始化
         self.apply(init_bert_params)
 
@@ -214,7 +214,7 @@ class UniMolModel(BaseUnicoreModel):
         """Build a new model instance."""
         return cls(args, task.dictionary)
 
-    def forward(
+    def construct(
         self,
         src_tokens,
         src_distance,
@@ -227,9 +227,11 @@ class UniMolModel(BaseUnicoreModel):
         if classification_head_name is not None:
             features_only = True
 
-        # 计算padding掩码（用ms.ops.equal）
-        padding_mask = ms.ops.equal(src_tokens, self.padding_idx)
-        if not padding_mask.any():
+        # 计算padding掩码（使用更稳定的方法）
+        padding_mask = mint.eq(src_tokens, self.padding_idx)
+        # 简化处理，直接跳过any()检查，在后续使用中处理None的情况
+        # 这样避免了内核问题
+        if src_tokens.shape[1] == 0:  # 如果序列长度为0
             padding_mask = None
         # 嵌入层前向
         x = self.embed_tokens(src_tokens)
@@ -240,9 +242,9 @@ class UniMolModel(BaseUnicoreModel):
             gbf_feature = self.gbf(dist, et)
             gbf_result = self.gbf_proj(gbf_feature)
             graph_attn_bias = gbf_result
-            # 张量操作：用ms.ops
-            graph_attn_bias = ms.ops.permute(graph_attn_bias, (0, 3, 1, 2))
-            graph_attn_bias = ms.ops.contiguous(graph_attn_bias)
+            # 张量操作：优先使用mint API
+            graph_attn_bias = mint.permute(graph_attn_bias, (0, 3, 1, 2))
+            # MindSpore中不需要显式调用contiguous
             graph_attn_bias = graph_attn_bias.reshape(-1, n_node, n_node)
             return graph_attn_bias
 
@@ -256,15 +258,16 @@ class UniMolModel(BaseUnicoreModel):
             delta_encoder_pair_rep_norm,
         ) = self.encoder(x, padding_mask=padding_mask, attn_mask=graph_attn_bias)
 
-        # 处理-inf值（用ms.ops.where）
-        encoder_pair_rep = ms.ops.where(
+        # 处理-inf值（优先使用mint API）
+        encoder_pair_rep = mint.where(
             encoder_pair_rep == float("-inf"),
-            ms.ops.zeros_like(encoder_pair_rep),
+            mint.zeros(encoder_pair_rep.shape, dtype=encoder_pair_rep.dtype),
             encoder_pair_rep
         )
 
         encoder_distance = None
         encoder_coord = None
+        logits = None
 
         # 预测头前向（按需）
         if not features_only:
@@ -275,7 +278,7 @@ class UniMolModel(BaseUnicoreModel):
             if self.args.masked_coord_loss > 0:
                 coords_emb = src_coord
                 if padding_mask is not None:
-                    atom_num = ms.ops.sum(1 - padding_mask.astype(x.dtype), dim=1).reshape(-1, 1, 1, 1)
+                    atom_num = ms.ops.sum(1 - padding_mask.astype(x.dtype), axis=1).reshape(-1, 1, 1, 1)
                 else:
                     atom_num = src_coord.shape[1]
                 # 坐标计算（用ms.ops）
@@ -284,7 +287,7 @@ class UniMolModel(BaseUnicoreModel):
                 coord_update = delta_pos / atom_num * attn_probs
                 pair_coords_mask = (1 - padding_mask.astype(ms.float32)).unsqueeze(-1) * (1 - padding_mask.astype(ms.float32)).unsqueeze(1)
                 coord_update = coord_update * pair_coords_mask.unsqueeze(-1)
-                coord_update = ms.ops.sum(coord_update, dim=2)
+                coord_update = ms.ops.sum(coord_update, axis=2)
                 encoder_coord = coords_emb + coord_update
             # 距离预测
             if self.args.masked_dist_loss > 0:
@@ -348,7 +351,7 @@ class MaskLMHead(nn.Cell):
         self.weight = weight
         self.bias = ms.Parameter(ms.ops.zeros(output_dim))
 
-    def forward(self, features, masked_tokens=None, **kwargs):
+    def construct(self, features, masked_tokens=None, **kwargs):
         if masked_tokens is not None:
             features = features[masked_tokens, :]
         # 前向（用mint.nn.functional）
@@ -375,7 +378,7 @@ class ClassificationHead(nn.Cell):
         self.dropout = nn.Dropout(p=pooler_dropout)  # mint.nn.Dropout
         self.out_proj = nn.Linear(inner_dim, num_classes)  # mint.nn.Linear
 
-    def forward(self, features,** kwargs):
+    def construct(self, features,** kwargs):
         x = features[:, 0, :]  # CLS token
         x = self.dropout(x)
         x = self.dense(x)
@@ -400,7 +403,7 @@ class NonLinearHead(nn.Cell):
         self.linear2 = nn.Linear(hidden, out_dim)    # mint.nn.Linear
         self.activation_fn = utils.get_activation_fn(activation_fn)
 
-    def forward(self, x):
+    def construct(self, x):
         x = self.linear1(x)
         x = self.activation_fn(x)
         x = self.linear2(x)
@@ -416,7 +419,7 @@ class DistanceHead(nn.Cell):
         self.out_proj = nn.Linear(heads, 1)    # mint.nn.Linear
         self.activation_fn = utils.get_activation_fn(activation_fn)
 
-    def forward(self, x):
+    def construct(self, x):
         bsz, seq_len, seq_len, _ = x.shape
         x = self.dense(x)
         x = self.activation_fn(x)
@@ -438,27 +441,30 @@ class GaussianLayer(nn.Cell):
     def __init__(self, K=128, edge_types=1024):
         super().__init__()
         self.K = K
-        self.means = nn.Embedding(1, K)  # mint.nn.Embedding
-        self.stds = nn.Embedding(1, K)   # mint.nn.Embedding
-        self.mul = nn.Embedding(edge_types, 1)  # mint.nn.Embedding
-        self.bias = nn.Embedding(edge_types, 1) # mint.nn.Embedding
+        from mindspore.nn import Embedding
+        self.means = Embedding(1, K)  # 标准MindSpore Embedding
+        self.stds = Embedding(1, K)   # 标准MindSpore Embedding
+        self.mul = Embedding(edge_types, 1)  # 标准MindSpore Embedding
+        self.bias = Embedding(edge_types, 1) # 标准MindSpore Embedding
         
         # 参数初始化（MindSpore风格）
-        self.means.weight.set_data(ms.common.initializer.Uniform(3)(self.means.weight.shape))
-        self.stds.weight.set_data(ms.common.initializer.Uniform(3)(self.stds.weight.shape))
-        self.bias.weight.set_data(ms.common.initializer.Constant(0)(self.bias.weight.shape))
-        self.mul.weight.set_data(ms.common.initializer.Constant(1)(self.mul.weight.shape))
+        from mindspore.common.initializer import initializer, Uniform, Constant
+        
+        self.means.embedding_table.set_data(initializer(Uniform(3), self.means.embedding_table.shape, self.means.embedding_table.dtype))
+        self.stds.embedding_table.set_data(initializer(Uniform(3), self.stds.embedding_table.shape, self.stds.embedding_table.dtype))
+        self.bias.embedding_table.set_data(initializer(Constant(0), self.bias.embedding_table.shape, self.bias.embedding_table.dtype))
+        self.mul.embedding_table.set_data(initializer(Constant(1), self.mul.embedding_table.shape, self.mul.embedding_table.dtype))
 
-    def forward(self, x, edge_type):
+    def construct(self, x, edge_type):
         # 类型转换（用ms.ops.astype）
         mul = self.mul(edge_type).astype(x.dtype)
         bias = self.bias(edge_type).astype(x.dtype)
         # 特征计算（用ms.ops）
         x = mul * ms.ops.unsqueeze(x, -1) + bias
         x = ms.ops.tile(x, (1, 1, 1, self.K))  # ms.ops.tile
-        mean = self.means.weight.astype(ms.float32).reshape(-1)  # ms.ops.reshape
-        std = ms.ops.abs(self.stds.weight.astype(ms.float32).reshape(-1)) + 1e-5
-        return gaussian(x.astype(ms.float32), mean, std).astype(self.means.weight.dtype)
+        mean = self.means.embedding_table.astype(ms.float32).reshape(-1)  # ms.ops.reshape
+        std = ms.ops.abs(self.stds.embedding_table.astype(ms.float32).reshape(-1)) + 1e-5
+        return gaussian(x.astype(ms.float32), mean, std).astype(self.means.embedding_table.dtype)
 
 
 @register_model_architecture("unimol", "unimol")

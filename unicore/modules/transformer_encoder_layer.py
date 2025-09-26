@@ -46,11 +46,11 @@ class TransformerEncoderLayer(nn.Cell):
             dropout=attention_dropout,
         )
         # layer norm associated with the self attention layer
-        self.self_attn_layer_norm = LayerNorm(self.embed_dim)
+        self.self_attn_layer_norm = LayerNorm((self.embed_dim,))
         # 替换nn.Linear为nn.Dense
         self.fc1 = nn.Dense(self.embed_dim, ffn_embed_dim)
         self.fc2 = nn.Dense(ffn_embed_dim, self.embed_dim)
-        self.final_layer_norm = LayerNorm(self.embed_dim)
+        self.final_layer_norm = LayerNorm((self.embed_dim,))
         self.post_ln = post_ln
 
     def construct(  # 替换forward为construct
@@ -68,6 +68,8 @@ class TransformerEncoderLayer(nn.Cell):
         if not self.post_ln:
             x = self.self_attn_layer_norm(x)
         # 自注意力计算
+        attn_weights = None
+        attn_probs = None
         x = self.self_attn(
             query=x,
             key_padding_mask=padding_mask,
@@ -75,7 +77,7 @@ class TransformerEncoderLayer(nn.Cell):
             return_attn=return_attn,
         )
         if return_attn:
-            x, attn_weights, attn_probs = x
+            x, attn_weights = x
         # 替换F.dropout为ops.dropout
         x = ops.dropout(x, p=self.dropout, training=self.training)
         x = residual + x
@@ -96,7 +98,7 @@ class TransformerEncoderLayer(nn.Cell):
         if not return_attn:
             return x
         else:
-            return x, attn_weights, attn_probs
+            return x, attn_weights
 # from typing import Dict, Optional
 
 # import torch
@@ -188,5 +190,5 @@ class TransformerEncoderLayer(nn.Cell):
 #         if not return_attn:
 #             return x
 #         else:
-#             return x, attn_weights, attn_probs
+#             return x, attn_weights
                 

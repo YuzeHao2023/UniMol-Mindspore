@@ -19,6 +19,8 @@ class BaseUnicoreModel(Cell):
 
     def __init__(self):
         super().__init__()
+        # 添加模型更新计数器，作为Parameter以便在分布式训练中正确同步
+        self._num_updates = ms.Parameter(ms.Tensor(0, ms.int32), requires_grad=False)
 
     @classmethod
     def add_args(cls, parser):
@@ -45,16 +47,30 @@ class BaseUnicoreModel(Cell):
 
         Overrides the method in :class:`mindspore.nn.Cell`.
         """
-        return super().load_state_dict(state_dict, strict)
+        # 适配MindSpore的参数加载机制
+        if isinstance(state_dict, dict):
+            # 如果是字典格式，使用load_param_into_net
+            param_not_load, ckpt_not_load = ms.load_param_into_net(self, state_dict, strict_load=strict)
+            return param_not_load, ckpt_not_load
+        else:
+            # 如果是其他格式，尝试调用父类方法
+            return super().load_state_dict(state_dict, strict)
 
     def set_num_updates(self, num_updates):
         """State from trainer to pass along to model at every update."""
-
+        # 更新模型的训练步数
+        self._num_updates.set_data(ms.Tensor(num_updates, ms.int32))
+        
         def _apply(m):
             if hasattr(m, "set_num_updates") and m != self:
                 m.set_num_updates(num_updates)
 
+        # 递归更新所有子模块的训练步数
         self.apply(_apply)
+    
+    def get_num_updates(self):
+        """Get current number of updates."""
+        return self._num_updates.asnumpy().item()
 # import logging
 
 # import torch
