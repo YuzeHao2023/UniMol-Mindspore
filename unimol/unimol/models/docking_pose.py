@@ -198,7 +198,7 @@ class DockingPoseModel(BaseUnicoreModel):
         # 替换张量索引赋值
         mol_pocket_pair_decoder_rep = ms.ops.where(
             mol_pocket_pair_decoder_rep == float("-inf"),
-            ms.ops.zeros_like(mol_pocket_pair_decoder_rep),
+                            ms.ops.zeros(mol_pocket_pair_decoder_rep.shape, dtype=mol_pocket_pair_decoder_rep.dtype),
             mol_pocket_pair_decoder_rep
         )
 
@@ -273,7 +273,7 @@ class DistanceHead(nn.Cell):  # MindSpore中模型层继承自Cell
         # 替换张量索引赋值
         x = ms.ops.where(
             x == float("-inf"),
-            ms.ops.zeros_like(x),
+            ms.ops.zeros(x.shape, dtype=x.dtype),
             x
         )
         x = self.dense(x)

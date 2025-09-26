@@ -10,7 +10,7 @@ import pickle
 import mindspore as ms
 from mindspore import Tensor, set_context, get_context
 from unicore import checkpoint_utils, options, utils
-from unicore.logging import progress_bar
+from unicore.log_utils import progress_bar
 from unicore import tasks
 
 # 设置Ascend设备（单卡环境）

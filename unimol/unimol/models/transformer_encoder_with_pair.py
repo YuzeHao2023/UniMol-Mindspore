@@ -4,8 +4,10 @@
 from typing import Optional
 import math
 import mindspore as ms
+import mindspore.mint as mint
 import mindspore.mint.nn as nn
 import mindspore.mint.nn.functional as F
+from mindspore.nn import CellList
 from unicore.modules import TransformerEncoderLayer, LayerNorm
 
 
@@ -31,19 +33,19 @@ class TransformerEncoderWithPair(nn.Cell):
         self.max_seq_len = max_seq_len
         self.embed_dim = embed_dim
         self.attention_heads = attention_heads
-        self.emb_layer_norm = LayerNorm(self.embed_dim)
+        self.emb_layer_norm = LayerNorm((self.embed_dim,))
         if not post_ln:
-            self.final_layer_norm = LayerNorm(self.embed_dim)
+            self.final_layer_norm = LayerNorm((self.embed_dim,))
         else:
             self.final_layer_norm = None
 
         if not no_final_head_layer_norm:
-            self.final_head_layer_norm = LayerNorm(attention_heads)
+            self.final_head_layer_norm = LayerNorm((attention_heads,))
         else:
             self.final_head_layer_norm = None
 
         # MindSpore中用CellList替代ModuleList
-        self.layers = nn.CellList(
+        self.layers = CellList(
             [
                 TransformerEncoderLayer(
                     embed_dim=self.embed_dim,
@@ -59,7 +61,7 @@ class TransformerEncoderWithPair(nn.Cell):
             ]
         )
 
-    def forward(
+    def construct(
         self,
         emb: ms.Tensor,
         attn_mask: Optional[ms.Tensor] = None,
@@ -74,7 +76,9 @@ class TransformerEncoderWithPair(nn.Cell):
         # 处理padding mask
         if padding_mask is not None:
             # 替换type_as为astype
-            x = x * (1 - padding_mask.unsqueeze(-1).astype(x.dtype))
+            # 需要转换padding_mask从(batch, seq)到(seq, batch, 1)以匹配x的格式
+            padding_mask_expanded = padding_mask.swapaxes(0, 1).unsqueeze(-1)  # (seq, batch, 1)
+            x = x * (1 - padding_mask_expanded.astype(x.dtype))
         input_attn_mask = attn_mask
         input_padding_mask = padding_mask
 
@@ -82,12 +86,10 @@ class TransformerEncoderWithPair(nn.Cell):
             if attn_mask is not None and padding_mask is not None:
                 # 合并key_padding_mask和attn_mask
                 # 替换view为reshape，size为shape
-                attn_mask = attn_mask.reshape(x.shape[0], -1, seq_len, seq_len)
-                # 替换masked_fill_为masked_fill（非原地操作），torch.bool为ms.bool_，type_as为astype
-                attn_mask = attn_mask.masked_fill(
-                    ms.ops.unsqueeze(ms.ops.unsqueeze(padding_mask, 1), 2).astype(ms.bool_),
-                    fill_val,
-                )
+                attn_mask = attn_mask.reshape(bsz, -1, seq_len, seq_len)
+                # 使用mint.where替代masked_fill解决兼容性问题
+                mask = ms.ops.unsqueeze(ms.ops.unsqueeze(padding_mask, 1), 2).astype(ms.bool_)
+                attn_mask = mint.where(mask, fill_val, attn_mask)
                 attn_mask = attn_mask.reshape(-1, seq_len, seq_len)  # 替换view为reshape
                 padding_mask = None
             return attn_mask, padding_mask
@@ -96,7 +98,7 @@ class TransformerEncoderWithPair(nn.Cell):
         attn_mask, padding_mask = fill_attn_mask(attn_mask, padding_mask)
 
         for i in range(len(self.layers)):
-            x, attn_mask, _ = self.layers[i](
+            x, attn_weights = self.layers[i](
                 x, padding_mask=padding_mask, attn_bias=attn_mask, return_attn=True
             )
 
@@ -128,18 +130,14 @@ class TransformerEncoderWithPair(nn.Cell):
 
         delta_pair_repr = attn_mask - input_attn_mask
         delta_pair_repr, _ = fill_attn_mask(delta_pair_repr, input_padding_mask, 0)
-        # 替换view、permute、contiguous为reshape、ms.ops.permute、ms.ops.contiguous
-        attn_mask = ms.ops.contiguous(
-            ms.ops.permute(
-                attn_mask.reshape(bsz, -1, seq_len, seq_len),
-                (0, 2, 3, 1)
-            )
+        # MindSpore中张量默认连续，不需要contiguous操作
+        attn_mask = ms.ops.permute(
+            attn_mask.reshape(bsz, -1, seq_len, seq_len),
+            (0, 2, 3, 1)
         )
-        delta_pair_repr = ms.ops.contiguous(
-            ms.ops.permute(
-                delta_pair_repr.reshape(bsz, -1, seq_len, seq_len),
-                (0, 2, 3, 1)
-            )
+        delta_pair_repr = ms.ops.permute(
+            delta_pair_repr.reshape(bsz, -1, seq_len, seq_len),
+            (0, 2, 3, 1)
         )
 
         pair_mask = token_mask[..., None] * token_mask[..., None, :]

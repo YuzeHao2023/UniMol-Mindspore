@@ -26,7 +26,7 @@ def rot_from_axis_angle(axis: ms.Tensor, angle: ms.Tensor) -> ms.Tensor:
     """ ((...), 3), ((...),) -> ((...), 3, 3) """
     # 归一化轴向量
     v1, v2, v3 = ms.ops.unbind(ms.ops.normalize(axis, dim=-1), dim=-1)
-    zero = ms.ops.zeros_like(v1)
+    zero = ms.ops.zeros(v1.shape, dtype=v1.dtype)
     # 构建叉乘矩阵
     cross_matrix = ms.ops.stack(
         (
@@ -51,7 +51,7 @@ def rot_from_axis_angle(axis: ms.Tensor, angle: ms.Tensor) -> ms.Tensor:
 def rot_from_euler(alpha_beta_gamma: ms.Tensor) -> ms.Tensor:
     """ rotation from euler angles. ((...), 3) -> ((...), 3, 3) """
     alpha, beta, gamma = ms.ops.unbind(alpha_beta_gamma.clone(), dim=-1)
-    zeros = ms.ops.zeros_like(alpha)
+    zeros = ms.ops.zeros(alpha.shape, dtype=alpha.dtype)
     # 构建Rx矩阵
     Rx_tensor = ms.ops.stack((
         (alpha + 1) / (alpha + 1), zeros, zeros,

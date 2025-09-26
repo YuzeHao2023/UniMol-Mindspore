@@ -22,7 +22,7 @@ from mindspore.nn.wrap import DistributedParallel
 
 from unicore import checkpoint_utils, models, optim, utils
 from unicore.distributed import utils as distributed_utils
-from unicore.logging import meters, metrics
+from unicore.log_utils import meters, metrics
 from unicore.nan_detector import NanDetector
 from unicore.optim import lr_scheduler
 from unicore.ema import ExponentialMovingAverageModel

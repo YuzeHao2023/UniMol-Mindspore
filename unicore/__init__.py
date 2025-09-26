@@ -19,7 +19,7 @@ __all__ = ["pdb"]
 
 # backwards compatibility to support `from unicore.X import Y`
 from unicore.distributed import utils as distributed_utils
-from unicore.logging import meters, metrics, progress_bar  # noqa
+from unicore.log_utils import meters, metrics, progress_bar  # noqa
 
 sys.modules["unicore.distributed_utils"] = distributed_utils
 sys.modules["unicore.meters"] = meters
